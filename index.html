@@ -20,8 +20,6 @@
 <video id="vid" playsinline></video>
 <div id="status"><b>RESPIRE TV</b><span id="status-txt">Écran prêt</span></div>
 
-<script src="https://www.youtube.com/iframe_api"></script>
-<script src="https://player.twitch.tv/js/embed/v1.js"></script>
 <script>
   const params = new URLSearchParams(location.search);
   const TW_PARENT = params.get('parent') || location.hostname || 'localhost';
@@ -44,16 +42,55 @@
     152: 'Le propriétaire de cette vidéo interdit sa lecture hors de YouTube.',
     153: 'YouTube refuse la page du lecteur (erreur 153) : héberge-la sur GitHub Pages (sky_media/github_page/LISEZMOI.txt).',
   };
-  setTimeout(() => { if (!ytApiReady && current && current.media.kind === 'youtube') status('Impossible de charger YouTube (connexion bloquée ?).'); }, 10000);
+  // ── Auto-réparation : si la vidéo ne démarre pas, la page se recharge toute seule et reprend la vidéo
+  //    (au même moment pour tout le monde). 3 essais, puis un message.
+  const store = {
+    get(k) { try { return JSON.parse(sessionStorage.getItem(k)); } catch (e) { return null; } },
+    set(k, v) { try { v == null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+  };
+  let watchdog = null;
+  function isPlaying() {
+    if (!current) return true;
+    const k = current.media.kind;
+    if (current.error) return true;   // vraie erreur affichée (vidéo privée…) : recharger n'y changerait rien
+    if (k === 'youtube') return el('status').classList.contains('hide') || !!(yt && yt.getPlayerState && [1, 2].includes(yt.getPlayerState()));
+    if (k === 'twitch') return true;
+    const v = el('vid'); return v.readyState >= 3 || !!v.error;
+  }
+  function armWatchdog(msg) {
+    clearTimeout(watchdog);
+    if (!msg || msg.paused || msg.media.kind === 'twitch') return;
+    watchdog = setTimeout(() => {
+      if (!current || isPlaying()) { store.set('tries', 0); return; }
+      const tries = (store.get('tries') || 0) + 1;
+      if (tries > 3) { store.set('tries', 0); store.set('pending', null); status('La vidéo ne démarre pas : relance-la depuis la télécommande.'); return; }
+      store.set('tries', tries);
+      location.reload();
+    }, 20000);
+  }
+  // YouTube pas chargé au bout de 8 s : on retente de charger son script
+  setTimeout(() => { if (!ytApiReady) addScript('https://www.youtube.com/iframe_api'); }, 8000);
+  setTimeout(() => { if (!ytApiReady && current && current.media.kind === 'youtube') status('Impossible de charger YouTube (connexion bloquée ?).'); }, 20000);
 
   function show(which) {
     ['yt', 'tw', 'vid'].forEach(k => { const e = el(k); if (e) e.style.display = (k === which) ? 'block' : 'none'; });
   }
 
+  // Les scripts YouTube et Twitch sont chargés APRÈS avoir déclaré ce rappel : sinon, quand YouTube est en cache,
+  // il pouvait se déclarer prêt avant que la page l'écoute → télé bloquée sur « Chargement… » (cause du bug).
   window.onYouTubeIframeAPIReady = function () {
+    if (ytApiReady) return;
     ytApiReady = true;
     if (queued) { const q = queued; queued = null; loadYouTube(q.m, q.pos, q.paused); }
   };
+  function addScript(src) { const s = document.createElement('script'); s.src = src; s.async = true; document.head.appendChild(s); }
+  addScript('https://www.youtube.com/iframe_api');
+  addScript('https://player.twitch.tv/js/embed/v1.js');
+  // Filet de sécurité : YouTube prêt mais rappel manqué
+  const ytPoll = setInterval(() => {
+    if (ytApiReady) return clearInterval(ytPoll);
+    if (window.YT && YT.loaded && YT.Player) { clearInterval(ytPoll); window.onYouTubeIframeAPIReady(); }
+  }, 300);
 
   let loadToken = 0;
   function loadYouTube(m, pos, paused) {
@@ -93,9 +130,9 @@
             if (paused) status(null);   // télé en pause : on montre l'image figée
             show('yt');
           },
-          onError: e => { status(YT_ERRORS[e.data] || ('Erreur YouTube ' + e.data + '.')); },
+          onError: e => { if (current) current.error = true; status(YT_ERRORS[e.data] || ('Erreur YouTube ' + e.data + '.')); },
           onStateChange: e => {
-            if (e.data === YT.PlayerState.PLAYING || e.data === YT.PlayerState.PAUSED) status(null);
+            if (e.data === YT.PlayerState.PLAYING || e.data === YT.PlayerState.PAUSED) { status(null); store.set('tries', 0); }
             if (e.data === YT.PlayerState.PLAYING && e.target.isMuted && e.target.isMuted()) { e.target.unMute(); e.target.setVolume(volume * 100); }
             if (e.data === YT.PlayerState.ENDED && current && current.loop && current.media.kind === 'youtube') {
               e.target.seekTo(0, true); e.target.playVideo();
@@ -115,7 +152,10 @@
     status(null);
     show('tw');
     el('tw').innerHTML = '';
-    if (typeof Twitch === 'undefined') return;
+    if (typeof Twitch === 'undefined') {   // script Twitch pas encore chargé : on réessaie
+      const tok = ++loadToken;
+      return setTimeout(() => { if (tok === loadToken && current && current.media.kind === 'twitch') loadTwitch(m); }, 500);
+    }
     tw = new Twitch.Player('tw', { channel: m.channel, parent: [TW_PARENT], width: '100%', height: '100%', autoplay: true, muted: false });
     tw.addEventListener(Twitch.Player.READY, () => { tw.setMuted(false); tw.setVolume(volume); });
   }
@@ -123,8 +163,8 @@
   function loadFile(m, pos, paused, loop) {
     status('Chargement de la vidéo…');
     const v = el('vid');
-    v.onplaying = () => status(null);
-    v.onerror = () => status('Impossible de lire ce fichier vidéo.');
+    v.onplaying = () => { status(null); store.set('tries', 0); };
+    v.onerror = () => { if (current) current.error = true; status('Impossible de lire ce fichier vidéo.'); };
     show('vid');
     v.loop = !!loop;
     v.volume = volume;
@@ -167,21 +207,38 @@
     else { const v = el('vid'); if (pos != null && isFinite(v.duration)) v.currentTime = current.loop ? pos % v.duration : pos; v.play().catch(() => {}); }
   }
 
+  function doLoad(d) {
+    stopAll();
+    current = { media: d.media, loop: d.loop };
+    volume = d.volume || 0;
+    if (d.media.kind === 'youtube') loadYouTube(d.media, d.position, d.paused);
+    else if (d.media.kind === 'twitch') loadTwitch(d.media);
+    else loadFile(d.media, d.position, d.paused, d.loop);
+    armWatchdog(d);
+  }
+
+  // Page rechargée par l'auto-réparation : on reprend la vidéo là où elle doit en être
+  {
+    const p = store.get('pending');
+    if (p && p.msg && (store.get('tries') || 0) > 0 && Date.now() - p.at < 10 * 60 * 1000) {
+      const m = Object.assign({}, p.msg, { resumed: true });
+      if (!m.paused) m.position = (m.position || 0) + (Date.now() - p.at) / 1000;
+      setTimeout(() => doLoad(m), 300);
+    }
+  }
+
   window.addEventListener('message', ev => {
     let d = ev.data;
     if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) { return; } }
     if (!d || !d.action) return;
     switch (d.action) {
       case 'load':
-        stopAll();
-        current = { media: d.media, loop: d.loop };
-        volume = d.volume || 0;
-        if (d.media.kind === 'youtube') loadYouTube(d.media, d.position, d.paused);
-        else if (d.media.kind === 'twitch') loadTwitch(d.media);
-        else loadFile(d.media, d.position, d.paused, d.loop);
+        if (!d.resumed) store.set('tries', 0);
+        store.set('pending', { msg: d, at: Date.now() });
+        doLoad(d);
         break;
-      case 'stop': stopAll(); break;
-      case 'volume': setVolume(d.value); break;
+      case 'stop': store.set('pending', null); clearTimeout(watchdog); stopAll(); break;
+      case 'volume': setVolume(d.value); { const p = store.get('pending'); if (p) { p.msg.volume = volume; store.set('pending', p); } } break;
       case 'pause': pause(); break;
       case 'resume': resume(d.position); break;
     }
