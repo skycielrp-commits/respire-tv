@@ -20,15 +20,15 @@
 <div id="tw"></div>
 <video id="vid" playsinline></video>
 <div id="status"><b>RESPIRE TV</b><span id="status-txt">Écran prêt</span></div>
-<div id="ver">lecteur v5</div>
+<div id="ver">lecteur v6</div>
 
 <script>
-  // Page lecteur des télés (sky_media). « lecteur v5 » en bas à droite = version de cette page (+ version du navigateur du jeu).
+  // Page lecteur des télés (sky_media). « lecteur v6 » en bas à droite = version de cette page (+ version du navigateur du jeu).
   // YouTube : lecteur intégré piloté directement (sans le script iframe_api de YouTube, qui se chargeait mal dans le jeu).
   const params = new URLSearchParams(location.search);
   const TW_PARENT = params.get('parent') || location.hostname || 'localhost';
   const el = id => document.getElementById(id);
-  { const m = navigator.userAgent.match(/Chrome\/(\d+)/); el('ver').textContent = 'lecteur v5 · Chrome ' + (m ? m[1] : '?'); }
+  { const m = navigator.userAgent.match(/Chrome\/(\d+)/); el('ver').textContent = 'lecteur v6 · Chrome ' + (m ? m[1] : '?'); }
 
   let current = null, volume = 0, tw = null;
 
@@ -51,7 +51,8 @@
 
   // ───────────── YouTube (lecteur intégré + commandes par messages) ─────────────
   // États YouTube : -1 non démarré, 0 fini, 1 lecture, 2 pause, 3 chargement, 5 prêt
-  const Y = { frame: null, state: -1, ready: false, muted: true, tok: 0, listen: null };
+  // alive = le lecteur YouTube nous a répondu au moins une fois (il marche, même s'il passe une pub)
+  const Y = { frame: null, state: -1, ready: false, alive: false, muted: true, tok: 0, listen: null };
 
   function ytCmd(func, args) {
     if (!Y.frame || !Y.frame.contentWindow) return;
@@ -69,8 +70,10 @@
     if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) { return; } }
     if (!d || !d.event) return;
     if (Y.listen) { clearInterval(Y.listen); Y.listen = null; }   // le lecteur nous répond : plus besoin de l'appeler
+    Y.alive = true;
     if (d.event === 'onReady') {
       Y.ready = true;
+      status(null);   // on laisse voir le lecteur : la vidéo, ou la pub YouTube qui passe avant
       if (current && current.media.kind === 'youtube') {
         if (current.paused) ytCmd('pauseVideo'); else ytCmd('playVideo');
       }
@@ -90,7 +93,7 @@
   function ytDestroy() {
     if (Y.listen) { clearInterval(Y.listen); Y.listen = null; }
     if (Y.frame) { Y.frame.remove(); Y.frame = null; }
-    Y.state = -1; Y.ready = false; Y.muted = true;
+    Y.state = -1; Y.ready = false; Y.alive = false; Y.muted = true;
   }
 
   function loadYouTube(m, pos, paused) {
@@ -129,7 +132,7 @@
     const kick = () => {
       if (tok !== Y.tok || !current || current.media.kind !== 'youtube' || current.paused) return;
       if (Y.state === 1) return;
-      if (Y.state !== 3) { ytCmd('mute'); Y.muted = true; ytCmd('playVideo'); }
+      if (Y.state === -1 || Y.state === 5 || Y.state === 2) ytCmd('playVideo');
       if (++tries < 15) setTimeout(kick, 2000);
     };
     setTimeout(kick, 2500);
@@ -220,7 +223,8 @@
   function isPlaying() {
     if (!current || current.error) return true;
     const k = current.media.kind;
-    if (k === 'youtube') return Y.state === 1 || Y.state === 2;
+    // Lecteur YouTube qui répond = il marche (pub en cours, mise en mémoire…) : on ne recharge surtout pas
+    if (k === 'youtube') return Y.alive || Y.state === 1 || Y.state === 2;
     if (k === 'twitch') return true;
     const v = el('vid'); return v.readyState >= 3 || !!v.error;
   }
