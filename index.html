@@ -12,6 +12,7 @@
   #status b { font-size: 64px; letter-spacing: 6px; color: #ff2e92; text-shadow: 0 0 30px #ff2e92; }
   #status span { font-size: 34px; color: #2fd8ff; max-width: 1100px; line-height: 1.35; }
   #status.hide { display: none; }
+  #ver { position: absolute; right: 18px; bottom: 12px; font: 16px Arial, sans-serif; color: rgba(255,255,255,.25); z-index: 6; }
 </style>
 </head>
 <body>
@@ -19,16 +20,17 @@
 <div id="tw"></div>
 <video id="vid" playsinline></video>
 <div id="status"><b>RESPIRE TV</b><span id="status-txt">Écran prêt</span></div>
+<div id="ver">lecteur v4</div>
 
 <script>
+  // Page lecteur des télés (sky_media). « lecteur v4 » en bas à droite = version de cette page.
+  // YouTube : lecteur intégré piloté directement (sans le script iframe_api de YouTube, qui se chargeait mal dans le jeu).
   const params = new URLSearchParams(location.search);
   const TW_PARENT = params.get('parent') || location.hostname || 'localhost';
-
-  let yt = null, ytApiReady = false, queued = null;
-  let tw = null, current = null, volume = 0;
   const el = id => document.getElementById(id);
 
-  // Écran plein « RESPIRE TV » (chargement / erreur) ; caché pendant la lecture
+  let current = null, volume = 0, tw = null;
+
   function status(txt) {
     if (txt) { el('status-txt').textContent = txt; el('status').classList.remove('hide'); }
     else el('status').classList.add('hide');
@@ -42,124 +44,116 @@
     152: 'Le propriétaire de cette vidéo interdit sa lecture hors de YouTube.',
     153: 'YouTube refuse la page du lecteur (erreur 153) : héberge-la sur GitHub Pages (sky_media/github_page/LISEZMOI.txt).',
   };
-  // ── Auto-réparation : si la vidéo ne démarre pas, la page se recharge toute seule et reprend la vidéo
-  //    (au même moment pour tout le monde). 3 essais, puis un message.
-  const store = {
-    get(k) { try { return JSON.parse(sessionStorage.getItem(k)); } catch (e) { return null; } },
-    set(k, v) { try { v == null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
-  };
-  let watchdog = null;
-  function isPlaying() {
-    if (!current) return true;
-    const k = current.media.kind;
-    if (current.error) return true;   // vraie erreur affichée (vidéo privée…) : recharger n'y changerait rien
-    if (k === 'youtube') return el('status').classList.contains('hide') || !!(yt && yt.getPlayerState && [1, 2].includes(yt.getPlayerState()));
-    if (k === 'twitch') return true;
-    const v = el('vid'); return v.readyState >= 3 || !!v.error;
-  }
-  function armWatchdog(msg) {
-    clearTimeout(watchdog);
-    if (!msg || msg.paused || msg.media.kind === 'twitch') return;
-    watchdog = setTimeout(() => {
-      if (!current || isPlaying()) { store.set('tries', 0); return; }
-      const tries = (store.get('tries') || 0) + 1;
-      if (tries > 3) { store.set('tries', 0); store.set('pending', null); status('La vidéo ne démarre pas : relance-la depuis la télécommande.'); return; }
-      store.set('tries', tries);
-      location.reload();
-    }, 20000);
-  }
-  // YouTube pas chargé au bout de 8 s : on retente de charger son script
-  setTimeout(() => { if (!ytApiReady) addScript('https://www.youtube.com/iframe_api'); }, 8000);
-  setTimeout(() => { if (!ytApiReady && current && current.media.kind === 'youtube') status('Impossible de charger YouTube (connexion bloquée ?).'); }, 20000);
-
   function show(which) {
     ['yt', 'tw', 'vid'].forEach(k => { const e = el(k); if (e) e.style.display = (k === which) ? 'block' : 'none'; });
   }
 
-  // Les scripts YouTube et Twitch sont chargés APRÈS avoir déclaré ce rappel : sinon, quand YouTube est en cache,
-  // il pouvait se déclarer prêt avant que la page l'écoute → télé bloquée sur « Chargement… » (cause du bug).
-  window.onYouTubeIframeAPIReady = function () {
-    if (ytApiReady) return;
-    ytApiReady = true;
-    if (queued) { const q = queued; queued = null; loadYouTube(q.m, q.pos, q.paused); }
-  };
-  function addScript(src) { const s = document.createElement('script'); s.src = src; s.async = true; document.head.appendChild(s); }
-  addScript('https://www.youtube.com/iframe_api');
-  addScript('https://player.twitch.tv/js/embed/v1.js');
-  // Filet de sécurité : YouTube prêt mais rappel manqué
-  const ytPoll = setInterval(() => {
-    if (ytApiReady) return clearInterval(ytPoll);
-    if (window.YT && YT.loaded && YT.Player) { clearInterval(ytPoll); window.onYouTubeIframeAPIReady(); }
-  }, 300);
+  // ───────────── YouTube (lecteur intégré + commandes par messages) ─────────────
+  // États YouTube : -1 non démarré, 0 fini, 1 lecture, 2 pause, 3 chargement, 5 prêt
+  const Y = { frame: null, state: -1, ready: false, muted: true, tok: 0, listen: null };
 
-  let loadToken = 0;
+  function ytCmd(func, args) {
+    if (!Y.frame || !Y.frame.contentWindow) return;
+    Y.frame.contentWindow.postMessage(JSON.stringify({ event: 'command', func, args: args || [], id: 1, channel: 'widget' }), '*');
+  }
+  function ytApplyVolume() {
+    if (!current || current.media.kind !== 'youtube') return;
+    if (Y.state === 1 && volume > 0) { if (Y.muted) { ytCmd('unMute'); Y.muted = false; } ytCmd('setVolume', [Math.round(volume * 100)]); }
+    else if (volume <= 0 && !Y.muted) { ytCmd('mute'); Y.muted = true; }
+  }
+
+  window.addEventListener('message', ev => {
+    if (!Y.frame || ev.source !== Y.frame.contentWindow) return;
+    let d = ev.data;
+    if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) { return; } }
+    if (!d || !d.event) return;
+    if (Y.listen) { clearInterval(Y.listen); Y.listen = null; }   // le lecteur nous répond : plus besoin de l'appeler
+    if (d.event === 'onReady') {
+      Y.ready = true;
+      if (current && current.media.kind === 'youtube') {
+        if (current.paused) ytCmd('pauseVideo'); else ytCmd('playVideo');
+      }
+    } else if (d.event === 'onError') {
+      if (current) current.error = true;
+      status(YT_ERRORS[d.info] || ('Erreur YouTube ' + d.info + '.'));
+    } else if (d.event === 'onStateChange' || (d.event === 'infoDelivery' && d.info && d.info.playerState != null)) {
+      const st = d.event === 'onStateChange' ? d.info : d.info.playerState;
+      if (st === Y.state) return;
+      Y.state = st;
+      if (st === 1 || st === 2) { status(null); store.set('tries', 0); }
+      if (st === 1) ytApplyVolume();
+      if (st === 0 && current && current.loop && !current.media.list) { ytCmd('seekTo', [0, true]); ytCmd('playVideo'); }
+    }
+  }, false);
+
+  function ytDestroy() {
+    if (Y.listen) { clearInterval(Y.listen); Y.listen = null; }
+    if (Y.frame) { Y.frame.remove(); Y.frame = null; }
+    Y.state = -1; Y.ready = false; Y.muted = true;
+  }
+
   function loadYouTube(m, pos, paused) {
     status('Chargement de la vidéo…');
-    // Lecture auto avec le son parfois bloquée par le navigateur (le lecteur reste « non démarré ») :
-    // on relance en muet toutes les 2 s, et le son revient dès que la vidéo joue.
-    const tok = ++loadToken;
+    ytDestroy();
+    const start = Math.max(0, Math.floor(pos || 0));
+    const q = new URLSearchParams({
+      autoplay: paused ? '0' : '1', mute: '1', controls: '0', disablekb: '1', rel: '0', modestbranding: '1',
+      iv_load_policy: '3', playsinline: '1', enablejsapi: '1', fs: '0',
+    });
+    if (start && !m.list) q.set('start', String(start));
+    if (location.protocol === 'https:') { q.set('origin', location.origin); q.set('widget_referrer', location.href); }
+    let src;
+    if (m.list) { q.set('listType', 'playlist'); q.set('list', m.list); src = 'https://www.youtube.com/embed/videoseries?' + q; }
+    else src = 'https://www.youtube.com/embed/' + encodeURIComponent(m.id) + '?' + q;
+    if (current && current.loop && !m.list) { q.set('loop', '1'); q.set('playlist', m.id); src = 'https://www.youtube.com/embed/' + encodeURIComponent(m.id) + '?' + q; }
+
+    const f = document.createElement('iframe');
+    f.allow = 'autoplay; encrypted-media; picture-in-picture';
+    f.setAttribute('frameborder', '0');
+    f.style.cssText = 'width:100%;height:100%;border:0';
+    f.src = src;
+    el('yt').replaceChildren(f);
+    Y.frame = f;
+    show('yt');
+    const tok = ++Y.tok;
+    // Le lecteur ne parle qu'après un « listening » : on l'appelle jusqu'à ce qu'il réponde
+    f.addEventListener('load', () => {
+      if (tok !== Y.tok) return;
+      const hello = () => f.contentWindow && f.contentWindow.postMessage(JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }), '*');
+      hello();
+      Y.listen = setInterval(hello, 250);
+    });
+    // Lecture auto parfois refusée : on relance (muet) toutes les 2 s tant que ça ne joue pas
     let tries = 0;
     const kick = () => {
-      if (tok !== loadToken || !current || current.media.kind !== 'youtube' || paused) return;
-      if (yt && yt.getPlayerState) {
-        const st = yt.getPlayerState();
-        if (st === YT.PlayerState.PLAYING) return;
-        if (st !== YT.PlayerState.BUFFERING) { yt.mute(); yt.playVideo(); }
-      }
+      if (tok !== Y.tok || !current || current.media.kind !== 'youtube' || current.paused) return;
+      if (Y.state === 1) return;
+      if (Y.state !== 3) { ytCmd('mute'); Y.muted = true; ytCmd('playVideo'); }
       if (++tries < 15) setTimeout(kick, 2000);
     };
     setTimeout(kick, 2500);
-    if (!ytApiReady) { queued = { m, pos, paused }; return; }
-    const start = Math.floor(pos || 0);
-    show('yt');
-    if (!yt) {
-      const vars = { autoplay: 1, controls: 0, disablekb: 1, rel: 0, modestbranding: 1, iv_load_policy: 3, playsinline: 1, start };
-      // Adresse d'origine du lecteur (YouTube l'exige, sinon « Erreur 153 »)
-      if (location.protocol === 'https:') { vars.origin = location.origin; vars.widget_referrer = location.href; }
-      if (m.list) { vars.listType = 'playlist'; vars.list = m.list; }
-      yt = new YT.Player('yt', {
-        width: '100%', height: '100%',
-        host: 'https://www.youtube.com',
-        videoId: m.list ? undefined : m.id,
-        playerVars: vars,
-        events: {
-          onReady: e => {
-            e.target.setVolume(volume * 100);
-            if (!m.list) e.target.seekTo(start, true);
-            paused ? e.target.pauseVideo() : e.target.playVideo();
-            if (paused) status(null);   // télé en pause : on montre l'image figée
-            show('yt');
-          },
-          onError: e => { if (current) current.error = true; status(YT_ERRORS[e.data] || ('Erreur YouTube ' + e.data + '.')); },
-          onStateChange: e => {
-            if (e.data === YT.PlayerState.PLAYING || e.data === YT.PlayerState.PAUSED) { status(null); store.set('tries', 0); }
-            if (e.data === YT.PlayerState.PLAYING && e.target.isMuted && e.target.isMuted()) { e.target.unMute(); e.target.setVolume(volume * 100); }
-            if (e.data === YT.PlayerState.ENDED && current && current.loop && current.media.kind === 'youtube') {
-              e.target.seekTo(0, true); e.target.playVideo();
-            }
-          }
-        }
-      });
-    } else {
-      if (m.list) yt.loadPlaylist({ list: m.list, listType: 'playlist', index: 0 });
-      else yt.loadVideoById({ videoId: m.id, startSeconds: start });
-      yt.setVolume(volume * 100);
-      if (paused) setTimeout(() => { yt.pauseVideo(); status(null); }, 400);
+    if (paused) {
+      // télé en pause : image figée au bon moment
+      setTimeout(() => { if (tok === Y.tok) { ytCmd('seekTo', [start, true]); ytCmd('pauseVideo'); status(null); } }, 1500);
     }
   }
 
+  // ───────────── Twitch ─────────────
+  let twTok = 0;
   function loadTwitch(m) {
     status(null);
     show('tw');
     el('tw').innerHTML = '';
+    const tok = ++twTok;
     if (typeof Twitch === 'undefined') {   // script Twitch pas encore chargé : on réessaie
-      const tok = ++loadToken;
-      return setTimeout(() => { if (tok === loadToken && current && current.media.kind === 'twitch') loadTwitch(m); }, 500);
+      return setTimeout(() => { if (tok === twTok && current && current.media.kind === 'twitch') loadTwitch(m); }, 500);
     }
     tw = new Twitch.Player('tw', { channel: m.channel, parent: [TW_PARENT], width: '100%', height: '100%', autoplay: true, muted: false });
     tw.addEventListener(Twitch.Player.READY, () => { tw.setMuted(false); tw.setVolume(volume); });
   }
+  (function () { const s = document.createElement('script'); s.src = 'https://player.twitch.tv/js/embed/v1.js'; s.async = true; document.head.appendChild(s); })();
 
+  // ───────────── Fichier vidéo ─────────────
   function loadFile(m, pos, paused, loop) {
     status('Chargement de la vidéo…');
     const v = el('vid');
@@ -177,8 +171,9 @@
 
   function stopAll() {
     current = null;
-    if (yt && yt.stopVideo) yt.stopVideo();
-    if (tw) { try { tw.pause(); } catch (e) {} el('tw').innerHTML = ''; tw = null; }
+    ytDestroy();
+    if (tw) { try { tw.pause(); } catch (e) {} tw = null; }
+    el('tw').innerHTML = '';
     const v = el('vid'); v.onerror = null; v.pause(); v.removeAttribute('src'); v.load();
     show(null);
     status('Écran prêt');
@@ -186,30 +181,58 @@
 
   function setVolume(val) {
     volume = Math.max(0, Math.min(1, val || 0));
-    if (yt && yt.setVolume) yt.setVolume(volume * 100);
+    ytApplyVolume();
     if (tw) { try { tw.setVolume(volume); } catch (e) {} }
     el('vid').volume = volume;
   }
 
   function pause() {
     if (!current) return;
+    current.paused = true;
     const k = current.media.kind;
-    if (k === 'youtube' && yt) yt.pauseVideo();
+    if (k === 'youtube') ytCmd('pauseVideo');
     else if (k === 'twitch' && tw) tw.pause();
     else el('vid').pause();
   }
 
   function resume(pos) {
     if (!current) return;
+    current.paused = false;
     const k = current.media.kind;
-    if (k === 'youtube' && yt) { if (!current.media.list && pos != null) yt.seekTo(Math.floor(pos), true); yt.playVideo(); }
+    if (k === 'youtube') { if (!current.media.list && pos != null) ytCmd('seekTo', [Math.floor(pos), true]); ytCmd('playVideo'); }
     else if (k === 'twitch' && tw) tw.play();
     else { const v = el('vid'); if (pos != null && isFinite(v.duration)) v.currentTime = current.loop ? pos % v.duration : pos; v.play().catch(() => {}); }
   }
 
+  // ───────────── Auto-réparation ─────────────
+  // Si la vidéo ne démarre pas en 20 s, la page se recharge et reprend la vidéo au bon moment (3 essais, puis un message).
+  const store = {
+    get(k) { try { return JSON.parse(sessionStorage.getItem(k)); } catch (e) { return null; } },
+    set(k, v) { try { v == null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+  };
+  let watchdog = null;
+  function isPlaying() {
+    if (!current || current.error) return true;
+    const k = current.media.kind;
+    if (k === 'youtube') return el('status').classList.contains('hide') || Y.state === 1 || Y.state === 2;
+    if (k === 'twitch') return true;
+    const v = el('vid'); return v.readyState >= 3 || !!v.error;
+  }
+  function armWatchdog(msg) {
+    clearTimeout(watchdog);
+    if (!msg || msg.paused || msg.media.kind === 'twitch') return;
+    watchdog = setTimeout(() => {
+      if (!current || isPlaying()) { store.set('tries', 0); return; }
+      const tries = (store.get('tries') || 0) + 1;
+      if (tries > 3) { store.set('tries', 0); store.set('pending', null); status('La vidéo ne démarre pas : relance-la depuis la télécommande.'); return; }
+      store.set('tries', tries);
+      location.reload();
+    }, 20000);
+  }
+
   function doLoad(d) {
     stopAll();
-    current = { media: d.media, loop: d.loop };
+    current = { media: d.media, loop: d.loop, paused: !!d.paused };
     volume = d.volume || 0;
     if (d.media.kind === 'youtube') loadYouTube(d.media, d.position, d.paused);
     else if (d.media.kind === 'twitch') loadTwitch(d.media);
@@ -227,7 +250,9 @@
     }
   }
 
+  // ───────────── Ordres du jeu ─────────────
   window.addEventListener('message', ev => {
+    if (Y.frame && ev.source === Y.frame.contentWindow) return;   // messages du lecteur YouTube : traités plus haut
     let d = ev.data;
     if (typeof d === 'string') { try { d = JSON.parse(d); } catch (e) { return; } }
     if (!d || !d.action) return;
