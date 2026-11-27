@@ -20,14 +20,15 @@
 <div id="tw"></div>
 <video id="vid" playsinline></video>
 <div id="status"><b>RESPIRE TV</b><span id="status-txt">Écran prêt</span></div>
-<div id="ver">lecteur v4</div>
+<div id="ver">lecteur v5</div>
 
 <script>
-  // Page lecteur des télés (sky_media). « lecteur v4 » en bas à droite = version de cette page.
+  // Page lecteur des télés (sky_media). « lecteur v5 » en bas à droite = version de cette page (+ version du navigateur du jeu).
   // YouTube : lecteur intégré piloté directement (sans le script iframe_api de YouTube, qui se chargeait mal dans le jeu).
   const params = new URLSearchParams(location.search);
   const TW_PARENT = params.get('parent') || location.hostname || 'localhost';
   const el = id => document.getElementById(id);
+  { const m = navigator.userAgent.match(/Chrome\/(\d+)/); el('ver').textContent = 'lecteur v5 · Chrome ' + (m ? m[1] : '?'); }
 
   let current = null, volume = 0, tw = null;
 
@@ -132,6 +133,11 @@
       if (++tries < 15) setTimeout(kick, 2000);
     };
     setTimeout(kick, 2500);
+    // Toujours rien au bout de 6 s : on retire notre écran « Chargement… » pour laisser voir ce que YouTube affiche
+    // (message, bouton, vérification…) : ça dit pourquoi la vidéo ne part pas.
+    setTimeout(() => {
+      if (tok === Y.tok && current && current.media.kind === 'youtube' && !current.error && Y.state !== 1 && Y.state !== 2) status(null);
+    }, 6000);
     if (paused) {
       // télé en pause : image figée au bon moment
       setTimeout(() => { if (tok === Y.tok) { ytCmd('seekTo', [start, true]); ytCmd('pauseVideo'); status(null); } }, 1500);
@@ -214,7 +220,7 @@
   function isPlaying() {
     if (!current || current.error) return true;
     const k = current.media.kind;
-    if (k === 'youtube') return el('status').classList.contains('hide') || Y.state === 1 || Y.state === 2;
+    if (k === 'youtube') return Y.state === 1 || Y.state === 2;
     if (k === 'twitch') return true;
     const v = el('vid'); return v.readyState >= 3 || !!v.error;
   }
